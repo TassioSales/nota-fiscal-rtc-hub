@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nota-fiscal-rtc-hub-backend"
-version = "0.1.0"
-description = "Backend FastAPI para emissão de NFS-e Padrão Nacional, Cupom Fiscal NFC-e e Motor Reforma Tributária (CBS/IBS/IS)"
+version = "0.2.0"
+description = "Sistema completo de emissão de NFS-e Padrão Nacional, Cupom Fiscal NFC-e e Motor Reforma Tributária (CBS/IBS/IS)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
     "ruff>=0.8.0",
 ]
 

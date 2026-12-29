@@ -1,7 +1,9 @@
-"""Motor fiscal brasileiro: CPF/CNPJ, chave 44 dígitos (mod 11), cálculo RTC (CBS/IBS/IS), XML e DANFSe/NFC-e."""
+"""Motor fiscal brasileiro: CPF/CNPJ, chave 44 dígitos, RTC (CBS/IBS/IS), XML SHA-256, QR SVG e DANFSe/NFC-e."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import os
 import random
@@ -20,16 +22,15 @@ UF_CODES: dict[str, str] = {
     "SC": "42", "RS": "43", "MS": "50", "MT": "51", "GO": "52", "DF": "53",
 }
 
-# Alíquotas de referência da transição da Reforma Tributária (EC 132/2023 & LC 214/2025)
 RTC_TRANSITION_RATES: dict[int, tuple[float, float]] = {
-    2026: (0.009, 0.001),  # Ano-teste: CBS 0,9% + IBS 0,1%
-    2027: (0.088, 0.001),  # Entrada integral CBS
+    2026: (0.009, 0.001),
+    2027: (0.088, 0.001),
     2028: (0.088, 0.001),
     2029: (0.088, 0.0177),
     2030: (0.088, 0.0354),
     2031: (0.088, 0.0531),
     2032: (0.088, 0.0708),
-    2033: (0.088, 0.177),  # Regime pleno: CBS 8,8% + IBS 17,7% (IVA 26,5%)
+    2033: (0.088, 0.177),
 }
 
 
@@ -82,7 +83,6 @@ def format_doc(doc: str) -> str:
 
 
 def compute_access_key_dv(key43: str) -> str:
-    """Calcula o dígito verificador módulo 11 (pesos 2..9 da direita para esquerda) padrão SEFAZ."""
     if len(key43) != 43 or not key43.isdigit():
         raise ValueError("Base da chave de acesso deve conter exatamente 43 dígitos")
     weight = 2
@@ -105,7 +105,6 @@ def generate_access_key(
     emissao_dt: datetime | None = None,
     codigo_numerico: int | None = None,
 ) -> str:
-    """Gera chave de acesso de 44 dígitos compatível com o layout SEFAZ/Nacional."""
     dt = emissao_dt or datetime.now(UTC)
     c_uf = UF_CODES.get(uf.upper(), "53")
     aamm = dt.strftime("%y%m")
@@ -146,20 +145,17 @@ def calculate_rtc_taxes(
     aliquota_is: float = 0.0,
     reducao_aliquota_pct: float = 0.0,
 ) -> TaxBreakdown:
-    """Calcula CBS, IBS, Imposto Seletivo (IS) e tributo legado (ISS/ICMS) para o ano-base."""
     ano = max(2026, min(2033, ano_referencia))
     cbs_ref, ibs_ref = RTC_TRANSITION_RATES[ano]
     fator_red = max(0.0, 1.0 - (reducao_aliquota_pct / 100.0))
 
     if regime == "simples_nacional":
-        # No Simples Nacional, a alíquota efetiva unificada reduz a incidência direta de IBS/CBS por fora.
         aliq_cbs = round(cbs_ref * 0.35 * fator_red, 5)
         aliq_ibs = round(ibs_ref * 0.35 * fator_red, 5)
         aliq_leg = round(aliquota_legado * 0.60, 5)
     else:
         aliq_cbs = round(cbs_ref * fator_red, 5)
         aliq_ibs = round(ibs_ref * fator_red, 5)
-        # Redução proporcional do tributo legado durante a transição 2029-2033
         if ano <= 2028:
             aliq_leg = aliquota_legado
         elif ano == 2033:
@@ -192,8 +188,13 @@ def calculate_rtc_taxes(
     )
 
 
-def try_external_rtc_calculator(payload: dict[str, Any], regime: str) -> dict[str, Any] | None:
-    """Integra opcionalmente com os serviços oficiais ReceitaFederal/calculadora-rtc-* quando configurados."""
+def try_external_rtc_calculator(
+    payload: dict[str, Any],
+    regime: str,
+    *,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any] | None:
+    """Consulta opcionalmente a API oficial ReceitaFederal/calculadora-rtc-* quando configurada."""
     url = (
         os.getenv("RTC_SIMPLES_URL")
         if regime == "simples_nacional"
@@ -201,8 +202,12 @@ def try_external_rtc_calculator(payload: dict[str, Any], regime: str) -> dict[st
     )
     if not url:
         return None
+    endpoint = f"{url.rstrip('/')}/api/calculadora/regime-geral"
     try:
-        resp = httpx.post(f"{url.rstrip('/')}/api/calculadora/regime-geral", json=payload, timeout=3.0)
+        if http_client is not None:
+            resp = http_client.post(endpoint, json=payload, timeout=3.0)
+        else:
+            resp = httpx.post(endpoint, json=payload, timeout=3.0)
         if resp.status_code == 200:
             return dict(resp.json())
     except Exception:
@@ -210,10 +215,28 @@ def try_external_rtc_calculator(payload: dict[str, Any], regime: str) -> dict[st
     return None
 
 
-def build_nfse_dps_xml(doc: dict[str, Any]) -> str:
-    """Gera XML no layout simplificado DPS / NFS-e Padrão Nacional com grupo Reforma Tributária (IBSCBS)."""
+def _attach_xml_digest_signature(root: ET.Element, ref_uri: str) -> str:
+    """Anexa bloco XMLDSig estrutural com DigestValue SHA-256 canônico (homologação)."""
+    canonical = ET.tostring(root, encoding="utf-8")
+    digest_b64 = base64.b64encode(hashlib.sha256(canonical).digest()).decode("ascii")
+    sig = ET.SubElement(root, "Signature", {"xmlns": "http://www.w3.org/2000/09/xmldsig#"})
+    signed_info = ET.SubElement(sig, "SignedInfo")
+    ET.SubElement(
+        signed_info,
+        "CanonicalizationMethod",
+        {"Algorithm": "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"},
+    )
+    ET.SubElement(signed_info, "SignatureMethod", {"Algorithm": "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"})
+    ref = ET.SubElement(signed_info, "Reference", {"URI": f"#{ref_uri}"})
+    ET.SubElement(ref, "DigestMethod", {"Algorithm": "http://www.w3.org/2001/04/xmlenc#sha256"})
+    ET.SubElement(ref, "DigestValue").text = digest_b64
+    return digest_b64
+
+
+def build_nfse_dps_xml(doc: dict[str, Any]) -> tuple[str, str]:
+    ref_id = f"NFS{doc['chave_acesso']}"
     root = ET.Element("NFSe", {"versao": "1.00", "xmlns": "http://www.sped.fazenda.gov.br/nfse"})
-    inf = ET.SubElement(root, "infNFSe", {"Id": f"NFS{doc['chave_acesso']}"})
+    inf = ET.SubElement(root, "infNFSe", {"Id": ref_id})
     ET.SubElement(inf, "nNFSe").text = str(doc["numero"])
     ET.SubElement(inf, "dhProc").text = doc["emitido_em"]
     ET.SubElement(inf, "cLocEmi").text = doc["municipio_ibge"]
@@ -243,13 +266,15 @@ def build_nfse_dps_xml(doc: dict[str, Any]) -> str:
     ET.SubElement(ibscbs, "pIBS").text = f"{doc['tributos']['aliquota_ibs'] * 100:.2f}"
     ET.SubElement(ibscbs, "vIBS").text = f"{doc['tributos']['valor_ibs']:.2f}"
 
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+    digest = _attach_xml_digest_signature(root, ref_id)
+    xml_text = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+    return xml_text, digest
 
 
-def build_nfce_xml(doc: dict[str, Any]) -> str:
-    """Gera XML de Cupom Fiscal Eletrônico (NFC-e modelo 65) com itens NCM e grupo IBSCBS/IS."""
+def build_nfce_xml(doc: dict[str, Any]) -> tuple[str, str]:
+    ref_id = f"NFe{doc['chave_acesso']}"
     root = ET.Element("NFe", {"xmlns": "http://www.portalfiscal.inf.br/nfe"})
-    inf = ET.SubElement(root, "infNFe", {"versao": "4.00", "Id": f"NFe{doc['chave_acesso']}"})
+    inf = ET.SubElement(root, "infNFe", {"versao": "4.00", "Id": ref_id})
 
     ide = ET.SubElement(inf, "ide")
     ET.SubElement(ide, "cUF").text = UF_CODES.get(doc["uf"].upper(), "53")
@@ -280,7 +305,8 @@ def build_nfce_xml(doc: dict[str, Any]) -> str:
 
     total = ET.SubElement(inf, "total")
     icms_tot = ET.SubElement(total, "ICMSTot")
-    ET.SubElement(icms_tot, "vProd").text = f"{doc['valor_total']:.2f}"
+    ET.SubElement(icms_tot, "vProd").text = f"{doc['valor_total'] + float(doc.get('desconto') or 0):.2f}"
+    ET.SubElement(icms_tot, "vDesc").text = f"{float(doc.get('desconto') or 0):.2f}"
     ET.SubElement(icms_tot, "vNF").text = f"{doc['valor_total']:.2f}"
     ET.SubElement(icms_tot, "vTotTrib").text = f"{doc['tributos']['total_tributos']:.2f}"
 
@@ -293,11 +319,45 @@ def build_nfce_xml(doc: dict[str, Any]) -> str:
     ET.SubElement(supl, "qrCode").text = (
         f"https://www.nfce.fazenda.gov.br/qrcode?p={doc['chave_acesso']}|2|2|1"
     )
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+    digest = _attach_xml_digest_signature(root, ref_id)
+    xml_text = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+    return xml_text, digest
+
+
+def render_deterministic_qr_svg(payload: str, size: int = 126) -> str:
+    """Gera matriz visual QR determinística em SVG puro para visualização offline no Cupom 80mm."""
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    grid = 21
+    cell = size // grid
+    rects: list[str] = []
+
+    def is_finder(r: int, c: int) -> bool:
+        for fr, fc in ((0, 0), (0, grid - 7), (grid - 7, 0)):
+            if fr <= r < fr + 7 and fc <= c < fc + 7:
+                dr, dc = r - fr, c - fc
+                return dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+        return False
+
+    for r in range(grid):
+        for c in range(grid):
+            on = is_finder(r, c)
+            if not on and not (
+                (r < 8 and c < 8) or (r < 8 and c >= grid - 8) or (r >= grid - 8 and c < 8)
+            ):
+                bit_idx = (r * grid + c) % (len(digest) * 8)
+                on = bool((digest[bit_idx // 8] >> (bit_idx % 8)) & 1)
+            if on:
+                rects.append(f'<rect x="{c * cell}" y="{r * cell}" width="{cell}" height="{cell}" fill="#111"/>')
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 {grid * cell} {grid * cell}" role="img" aria-label="QR Code NFC-e">'
+        f'<rect width="100%" height="100%" fill="#fff"/>{"".join(rects)}</svg>'
+    )
 
 
 def render_printable_document_html(doc: dict[str, Any]) -> str:
-    """Renderiza DANFSe (A4) ou Cupom Fiscal Térmico 80mm em HTML pronto para impressão."""
     esc = html.escape
     trib = doc["tributos"]
     status_badge = (
@@ -314,15 +374,20 @@ def render_printable_document_html(doc: dict[str, Any]) -> str:
             f"<td style='text-align:right'>R$ {it['subtotal']:.2f}</td></tr>"
             for it in doc.get("itens") or []
         )
+        qr_svg = render_deterministic_qr_svg(doc["chave_acesso"])
+        desconto = float(doc.get("desconto") or 0.0)
+        valor_pago = float(doc.get("valor_pago") or doc["valor_total"])
+        troco = max(0.0, round(valor_pago - float(doc["valor_total"]), 2))
         return f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><title>Cupom NFC-e #{doc['numero']}</title>
 <style>
-  body {{ font-family: 'Courier New', monospace; width: 300px; margin: 16px auto; color: #111; font-size: 12px; }}
+  body {{ font-family: 'Courier New', monospace; width: 302px; margin: 16px auto; color: #111; font-size: 12px; }}
   h1 {{ font-size: 14px; text-align: center; margin: 0 0 4px; }}
   .sep {{ border-top: 1px dashed #333; margin: 8px 0; }}
   table {{ width: 100%; border-collapse: collapse; }}
   td {{ padding: 2px 0; vertical-align: top; }}
   .key {{ word-break: break-all; font-size: 10px; text-align: center; }}
+  .qr {{ display: flex; justify-content: center; margin: 10px 0; }}
   @media print {{ button {{ display: none; }} }}
 </style></head><body>
   <h1>{esc(doc['emitente_nome'])}</h1>
@@ -333,8 +398,9 @@ def render_printable_document_html(doc: dict[str, Any]) -> str:
   <table><thead><tr><th align="left">Item</th><th align="right">Qtd</th><th align="right">Subtotal</th></tr></thead>
   <tbody>{items_html}</tbody></table>
   <div class="sep"></div>
+  <div>Desconto: R$ {desconto:.2f}</div>
   <div><strong>TOTAL A PAGAR: R$ {doc['valor_total']:.2f}</strong></div>
-  <div>Pagamento: {esc(doc.get('forma_pagamento') or 'PIX')}</div>
+  <div>Pagamento ({esc(doc.get('forma_pagamento') or 'PIX')}): R$ {valor_pago:.2f} | Troco: R$ {troco:.2f}</div>
   <div class="sep"></div>
   <div>Tributos RTC ({trib['ano_referencia']} · {esc(trib['regime'])}):</div>
   <div>CBS: R$ {trib['valor_cbs']:.2f} | IBS: R$ {trib['valor_ibs']:.2f} | IS: R$ {trib['valor_is']:.2f}</div>
@@ -342,7 +408,8 @@ def render_printable_document_html(doc: dict[str, Any]) -> str:
   <div class="sep"></div>
   <div>NFC-e nº {doc['numero']} Série {doc['serie']} · {esc(doc['emitido_em'][:19])}</div>
   <div class="key">Chave: {esc(doc['chave_acesso'])}</div>
-  <div style="text-align:center;margin-top:12px"><button onclick="window.print()">Imprimir Cupom</button></div>
+  <div class="qr">{qr_svg}</div>
+  <div style="text-align:center;margin-top:8px"><button onclick="window.print()">Imprimir Cupom</button></div>
 </body></html>"""
 
     return f"""<!doctype html>
@@ -359,6 +426,7 @@ def render_printable_document_html(doc: dict[str, Any]) -> str:
     <h1>DANFSe — Documento Auxiliar da NFS-e Padrão Nacional</h1>
     <div>Nº <strong>{doc['numero']}</strong> · Série {doc['serie']} · Emissão: {esc(doc['emitido_em'][:19])}</div>
     <div class="mono">Chave de Acesso: {esc(doc['chave_acesso'])}</div>
+    <div class="mono">Digest SHA-256: {esc(doc.get('xml_digest') or '-')}</div>
     {status_badge}
   </div>
   <div class="grid">

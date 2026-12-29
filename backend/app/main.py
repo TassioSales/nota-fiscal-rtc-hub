@@ -1,8 +1,12 @@
-"""API FastAPI para Emissão de NFS-e, Cupom Fiscal NFC-e e Simulação Reforma Tributária (RTC)."""
+"""API FastAPI completa: Cadastros, NFS-e, NFC-e, Eventos (CC-e/Cancelamento), Exportação CSV/ZIP e Simulador RTC."""
 
 from __future__ import annotations
 
+import csv
+import io
 import os
+import sqlite3
+import zipfile
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Literal
@@ -26,10 +30,10 @@ from app.storage import DocumentStore
 
 app = FastAPI(
     title="Nota Fiscal & Cupom RTC Hub API",
-    version="0.1.0",
+    version="0.2.0",
     description=(
-        "Emissão de NFS-e (Padrão Nacional) e Cupom Fiscal (NFC-e) com motor de cálculo "
-        "da Reforma Tributária (CBS/IBS/IS) compatível com a Calculadora RTC da Receita Federal."
+        "Sistema completo de emissão de NFS-e (Padrão Nacional) e Cupom Fiscal (NFC-e) com "
+        "cadastros, eventos fiscais (CC-e/Cancelamento), exportação contábil e motor da Reforma Tributária."
     ),
 )
 
@@ -43,6 +47,33 @@ app.add_middleware(
 
 def get_store() -> DocumentStore:
     return DocumentStore()
+
+
+# --- Schemas ---
+class EmitenteCreate(BaseModel):
+    razao_social: str = Field(..., min_length=2)
+    cnpj: str
+    uf: str = Field("DF", min_length=2, max_length=2)
+    municipio_ibge: str = Field("5300108", min_length=7, max_length=7)
+    regime: Literal["regime_regular", "simples_nacional"] = "regime_regular"
+    inscricao_municipal: str = ""
+    ambiente: Literal["homologacao", "producao"] = "homologacao"
+
+
+class ClienteCreate(BaseModel):
+    nome: str = Field(..., min_length=2)
+    documento: str
+    email: str = ""
+    uf: str = Field("DF", min_length=2, max_length=2)
+
+
+class CatalogoCreate(BaseModel):
+    tipo: Literal["PRODUTO", "SERVICO"]
+    codigo: str = Field(..., min_length=1)
+    descricao: str = Field(..., min_length=2)
+    ncm_ou_cserv: str = Field(..., min_length=4)
+    valor_unitario: float = Field(..., gt=0)
+    aliquota_is: float = Field(0.0, ge=0.0, le=0.50)
 
 
 class SimularRTCRequest(BaseModel):
@@ -87,20 +118,24 @@ class EmitirNFCeRequest(BaseModel):
     destinatario_nome: str = "CONSUMIDOR FINAL"
     destinatario_documento: str = ""
     forma_pagamento: Literal["PIX", "CREDITO", "DEBITO", "DINHEIRO"] = "PIX"
+    desconto: float = Field(0.0, ge=0.0)
+    valor_pago: float | None = Field(None, ge=0.0)
     regime: Literal["regime_regular", "simples_nacional"] = "simples_nacional"
     ano_referencia: int = Field(2026, ge=2026, le=2033)
     aliquota_icms: float = Field(0.18, ge=0.0, le=0.35)
     itens: list[ItemCupom] = Field(..., min_length=1)
 
 
-class CancelarDocumentoRequest(BaseModel):
-    motivo: str = Field(..., min_length=15, description="Justificativa mínima de 15 caracteres (padrão SEFAZ)")
+class EventoJustificativaRequest(BaseModel):
+    motivo: str = Field(..., min_length=15, description="Texto mínimo de 15 caracteres (padrão SEFAZ)")
 
 
+# --- Health & Seed ---
 @app.get("/api/health")
 def health() -> dict[str, object]:
     return {
         "status": "ok",
+        "version": "0.2.0",
         "receita_federal_rtc": {
             "regime_regular_conectado": bool(os.getenv("RTC_REGULAR_URL")),
             "simples_nacional_conectado": bool(os.getenv("RTC_SIMPLES_URL")),
@@ -110,6 +145,77 @@ def health() -> dict[str, object]:
     }
 
 
+@app.post("/api/seed")
+def seed_data() -> dict[str, int]:
+    return get_store().seed_defaults()
+
+
+# --- Cadastros CRUD ---
+@app.get("/api/emitentes")
+def listar_emitentes() -> list[dict[str, object]]:
+    return get_store().list_emitentes()
+
+
+@app.post("/api/emitentes", status_code=201)
+def criar_emitente(req: EmitenteCreate) -> dict[str, object]:
+    if not validate_cnpj(req.cnpj):
+        raise HTTPException(status_code=422, detail="CNPJ do emitente inválido.")
+    try:
+        return get_store().create_emitente(req.model_dump())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="CNPJ já cadastrado.") from exc
+
+
+@app.delete("/api/emitentes/{item_id}")
+def excluir_emitente(item_id: int) -> dict[str, bool]:
+    if not get_store().delete_emitente(item_id):
+        raise HTTPException(status_code=404, detail="Emitente não encontrado.")
+    return {"deleted": True}
+
+
+@app.get("/api/clientes")
+def listar_clientes() -> list[dict[str, object]]:
+    return get_store().list_clientes()
+
+
+@app.post("/api/clientes", status_code=201)
+def criar_cliente(req: ClienteCreate) -> dict[str, object]:
+    if not validate_cpf_or_cnpj(req.documento):
+        raise HTTPException(status_code=422, detail="CPF/CNPJ do cliente inválido.")
+    try:
+        return get_store().create_cliente(req.model_dump())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Documento já cadastrado.") from exc
+
+
+@app.delete("/api/clientes/{item_id}")
+def excluir_cliente(item_id: int) -> dict[str, bool]:
+    if not get_store().delete_cliente(item_id):
+        raise HTTPException(status_code=404, detail="Cliente não encontrado.")
+    return {"deleted": True}
+
+
+@app.get("/api/catalogo")
+def listar_catalogo(tipo: str | None = None) -> list[dict[str, object]]:
+    return get_store().list_catalogo(tipo=tipo)
+
+
+@app.post("/api/catalogo", status_code=201)
+def criar_item_catalogo(req: CatalogoCreate) -> dict[str, object]:
+    try:
+        return get_store().create_catalogo_item(req.model_dump())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Código já cadastrado no catálogo.") from exc
+
+
+@app.delete("/api/catalogo/{item_id}")
+def excluir_item_catalogo(item_id: int) -> dict[str, bool]:
+    if not get_store().delete_catalogo_item(item_id):
+        raise HTTPException(status_code=404, detail="Item não encontrado.")
+    return {"deleted": True}
+
+
+# --- Simulador RTC ---
 @app.post("/api/rtc/simular")
 def simular_rtc(req: SimularRTCRequest) -> dict[str, object]:
     atual = calculate_rtc_taxes(
@@ -159,6 +265,7 @@ def simular_rtc(req: SimularRTCRequest) -> dict[str, object]:
     }
 
 
+# --- Emissão NFS-e & NFC-e ---
 @app.post("/api/nfse/emitir", status_code=201)
 def emitir_nfse(req: EmitirNFSeRequest) -> dict[str, object]:
     if not validate_cnpj(req.emitente_cnpj):
@@ -199,13 +306,17 @@ def emitir_nfse(req: EmitirNFSeRequest) -> dict[str, object]:
         "descricao": req.descricao,
         "codigo_servico": req.codigo_servico,
         "forma_pagamento": None,
+        "desconto": 0.0,
+        "valor_pago": round(req.valor_servico, 2),
         "regime": req.regime,
         "ano_referencia": req.ano_referencia,
         "valor_total": round(req.valor_servico, 2),
         "itens": [],
         "tributos": tributos,
     }
-    doc["xml_conteudo"] = build_nfse_dps_xml(doc)
+    xml_text, digest = build_nfse_dps_xml(doc)
+    doc["xml_conteudo"] = xml_text
+    doc["xml_digest"] = digest
     return store.save(doc)
 
 
@@ -217,11 +328,11 @@ def emitir_nfce(req: EmitirNFCeRequest) -> dict[str, object]:
         raise HTTPException(status_code=422, detail="CPF/CNPJ do consumidor inválido.")
 
     itens_calc = []
-    valor_total = 0.0
+    bruto = 0.0
     valor_is_total = 0.0
     for item in req.itens:
         subtotal = round(item.quantidade * item.valor_unitario, 2)
-        valor_total += subtotal
+        bruto += subtotal
         valor_is_total += round(subtotal * item.aliquota_is, 2)
         itens_calc.append(
             {
@@ -235,7 +346,14 @@ def emitir_nfce(req: EmitirNFCeRequest) -> dict[str, object]:
             }
         )
 
-    valor_total = round(valor_total, 2)
+    if req.desconto >= bruto:
+        raise HTTPException(status_code=422, detail="Desconto não pode ser igual ou superior ao total bruto.")
+
+    valor_total = round(bruto - req.desconto, 2)
+    valor_pago = round(req.valor_pago if req.valor_pago is not None else valor_total, 2)
+    if valor_pago < valor_total:
+        raise HTTPException(status_code=422, detail="Valor pago é inferior ao total líquido do cupom.")
+
     aliq_is_efetiva = (valor_is_total / valor_total) if valor_total > 0 else 0.0
     tax = calculate_rtc_taxes(
         valor_total,
@@ -267,19 +385,28 @@ def emitir_nfce(req: EmitirNFCeRequest) -> dict[str, object]:
         "descricao": f"Cupom Fiscal NFC-e ({len(itens_calc)} item(ns))",
         "codigo_servico": None,
         "forma_pagamento": req.forma_pagamento,
+        "desconto": round(req.desconto, 2),
+        "valor_pago": valor_pago,
         "regime": req.regime,
         "ano_referencia": req.ano_referencia,
         "valor_total": valor_total,
         "itens": itens_calc,
         "tributos": asdict(tax),
     }
-    doc["xml_conteudo"] = build_nfce_xml(doc)
+    xml_text, digest = build_nfce_xml(doc)
+    doc["xml_conteudo"] = xml_text
+    doc["xml_digest"] = digest
     return store.save(doc)
 
 
+# --- Documentos, Eventos e Exportações ---
 @app.get("/api/documentos")
-def listar_documentos(tipo: str | None = None, status: str | None = None) -> list[dict[str, object]]:
-    return get_store().list_documents(tipo=tipo, status=status)
+def listar_documentos(
+    tipo: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+) -> list[dict[str, object]]:
+    return get_store().list_documents(tipo=tipo, status=status, q=q)
 
 
 @app.get("/api/documentos/{doc_id}")
@@ -307,7 +434,7 @@ def visualizar_danfe(doc_id: int) -> Response:
 
 
 @app.post("/api/documentos/{doc_id}/cancelar")
-def cancelar_documento(doc_id: int, req: CancelarDocumentoRequest) -> dict[str, object]:
+def cancelar_documento(doc_id: int, req: EventoJustificativaRequest) -> dict[str, object]:
     store = get_store()
     doc = store.get(doc_id)
     if not doc:
@@ -317,6 +444,62 @@ def cancelar_documento(doc_id: int, req: CancelarDocumentoRequest) -> dict[str, 
     updated = store.cancel(doc_id, req.motivo)
     assert updated is not None
     return updated
+
+
+@app.post("/api/documentos/{doc_id}/carta-correcao")
+def registrar_carta_correcao(doc_id: int, req: EventoJustificativaRequest) -> dict[str, object]:
+    store = get_store()
+    doc = store.get(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Documento não encontrado.")
+    if doc["status"] == "CANCELADA":
+        raise HTTPException(status_code=409, detail="Não é possível emitir CC-e para documento cancelado.")
+    ev = store.add_event(doc_id, "CARTA_CORRECAO", req.motivo)
+    return {"documento_id": doc_id, "evento": ev}
+
+
+@app.get("/api/exportar/csv")
+def exportar_livro_csv() -> Response:
+    docs = get_store().list_documents()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "id", "tipo", "numero", "serie", "status", "emitido_em", "chave_acesso",
+            "emitente_cnpj", "destinatario_nome", "regime", "ano_referencia",
+            "valor_total", "valor_cbs", "valor_ibs", "valor_is", "valor_legado", "carga_efetiva_pct",
+        ]
+    )
+    for d in docs:
+        t = d["tributos"]
+        writer.writerow(
+            [
+                d["id"], d["tipo"], d["numero"], d["serie"], d["status"], d["emitido_em"], d["chave_acesso"],
+                d["emitente_cnpj"], d["destinatario_nome"], d["regime"], d["ano_referencia"],
+                f"{d['valor_total']:.2f}", f"{t['valor_cbs']:.2f}", f"{t['valor_ibs']:.2f}",
+                f"{t['valor_is']:.2f}", f"{t['valor_tributo_legado']:.2f}", f"{t['carga_efetiva_pct']:.2f}",
+            ]
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="livro-fiscal-rtc.csv"'},
+    )
+
+
+@app.get("/api/exportar/xml-lote")
+def exportar_xml_lote() -> Response:
+    docs = [d for d in get_store().list_documents() if d["status"] == "AUTORIZADA"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for d in docs:
+            fname = f"{d['tipo']}_{d['numero']:06d}_{d['chave_acesso']}.xml"
+            zf.writestr(fname, d["xml_conteudo"])
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="xml-lote-fiscal.zip"'},
+    )
 
 
 @app.get("/api/analytics/resumo")

@@ -8,6 +8,7 @@ on:
 
 jobs:
   backend:
+    name: Backend (Lint + Pytest + Coverage >= 85%)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -19,9 +20,10 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: ruff check app tests
-      - run: pytest -v
+      - run: pytest -v --cov=app --cov-report=term-missing --cov-fail-under=85
 
   frontend:
+    name: Frontend (Vitest + Typecheck + Vite Build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -32,4 +34,64 @@ jobs:
         with:
           node-version: "20"
       - run: npm install
+      - run: npm test
       - run: npm run build
+
+  e2e:
+    name: Live Full-Stack E2E Smoke & Docker Compose Config
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+      - name: Install backend and run live HTTP E2E flow
+        working-directory: backend
+        run: |
+          pip install -e .
+          NFE_HUB_DB_PATH=/tmp/e2e_fiscal.db uvicorn app.main:app --host 127.0.0.1 --port 8011 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:8011/api/health && break
+            sleep 1
+          done
+          python - <<'PY'
+          import httpx, zipfile, io
+          base = "http://127.0.0.1:8011"
+          assert httpx.post(f"{base}/api/seed").json()["catalogo"] == 3
+          nfse = httpx.post(f"{base}/api/nfse/emitir", json={
+              "emitente_nome": "Sales Data Analytics Ltda",
+              "emitente_cnpj": "11.222.333/0001-81",
+              "destinatario_nome": "Tomador E2E",
+              "destinatario_documento": "529.982.247-25",
+              "descricao": "Consultoria E2E",
+              "valor_servico": 3000.0,
+          }).json()
+          assert nfse["status"] == "AUTORIZADA"
+          assert httpx.post(f"{base}/api/documentos/{nfse['id']}/carta-correcao", json={
+              "motivo": "Ajuste descritivo registrado via teste E2E"
+          }).status_code == 200
+          nfce = httpx.post(f"{base}/api/nfce/emitir", json={
+              "emitente_nome": "Mercado E2E",
+              "emitente_cnpj": "11.222.333/0001-81",
+              "forma_pagamento": "DINHEIRO",
+              "desconto": 2.0,
+              "valor_pago": 50.0,
+              "itens": [{"descricao": "Cafe", "ncm": "09012100", "quantidade": 1, "valor_unitario": 40.0}],
+          }).json()
+          assert nfce["valor_total"] == 38.0
+          assert "<svg" in httpx.get(f"{base}/api/documentos/{nfce['id']}/danfe").text
+          zf = zipfile.ZipFile(io.BytesIO(httpx.get(f"{base}/api/exportar/xml-lote").content))
+          assert len(zf.namelist()) == 2
+          assert "chave_acesso" in httpx.get(f"{base}/api/exportar/csv").text
+          assert httpx.post(f"{base}/api/documentos/{nfce['id']}/cancelar", json={
+              "motivo": "Cancelamento validado no pipeline E2E"
+          }).json()["status"] == "CANCELADA"
+          resumo = httpx.get(f"{base}/api/analytics/resumo").json()
+          assert resumo["autorizadas"] == 1 and resumo["canceladas"] == 1
+          print("E2E OK:", resumo)
+          PY
