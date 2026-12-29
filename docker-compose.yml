@@ -1,16 +1,34 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fiscal
+      POSTGRES_PASSWORD: fiscal_dev_password
+      POSTGRES_DB: nota_fiscal_rtc
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fiscal -d nota_fiscal_rtc"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build: ./backend
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      - NFE_HUB_DB_PATH=/app/data/nota_fiscal_rtc.db
+      - DATABASE_URL=postgresql+psycopg://fiscal:fiscal_dev_password@postgres:5432/nota_fiscal_rtc
+      - NFE_HUB_JWT_SECRET=troque-este-segredo-em-producao
       # Opcional: conecte diretamente aos serviços oficiais da Receita Federal (github.com/ReceitaFederal)
       # - RTC_REGULAR_URL=http://rtc-regular:8080
       # - RTC_SIMPLES_URL=http://rtc-simples:8081
       # - DANFSE_SERVICE_URL=http://danfse:8082
-    volumes:
-      - fiscal_data:/app/data
 
   frontend:
     build: ./frontend
@@ -20,4 +38,4 @@ services:
       - backend
 
 volumes:
-  fiscal_data:
+  postgres_data:

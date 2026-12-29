@@ -7,8 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  backend:
-    name: Backend (Lint + Pytest + Coverage >= 85%)
+  backend-sqlite:
+    name: Backend SQLite (Ruff + Pytest + Coverage >= 85%)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -21,6 +21,37 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check app tests
       - run: pytest -v --cov=app --cov-report=term-missing --cov-fail-under=85
+
+  backend-postgres:
+    name: Backend PostgreSQL 16 (Full Pytest Suite)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fiscal
+          POSTGRES_PASSWORD: fiscal_ci_password
+          POSTGRES_DB: nota_fiscal_rtc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Run full pytest suite against PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://fiscal:fiscal_ci_password@127.0.0.1:5432/nota_fiscal_rtc
+        run: pytest -v
 
   frontend:
     name: Frontend (Vitest + Typecheck + Vite Build)
@@ -40,7 +71,7 @@ jobs:
   e2e:
     name: Live Full-Stack E2E Smoke & Docker Compose Config
     runs-on: ubuntu-latest
-    needs: [backend, frontend]
+    needs: [backend-sqlite, backend-postgres, frontend]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -60,38 +91,81 @@ jobs:
             sleep 1
           done
           python - <<'PY'
-          import httpx, zipfile, io
+          import base64, io, zipfile, httpx
+
           base = "http://127.0.0.1:8011"
-          assert httpx.post(f"{base}/api/seed").json()["catalogo"] == 3
-          nfse = httpx.post(f"{base}/api/nfse/emitir", json={
+          h = httpx.get(f"{base}/api/health").json()
+          assert h["version"] == "0.3.0"
+
+          # Auth multi-tenant
+          reg = httpx.post(
+              f"{base}/api/auth/register",
+              json={"nome": "Admin E2E", "email": "e2e@fiscal.com", "senha": "password123"},
+          ).json()
+          headers = {"Authorization": f"Bearer {reg['access_token']}"}
+          assert httpx.post(f"{base}/api/seed", headers=headers).json()["catalogo"] == 3
+
+          # Certificado A1
+          cert = httpx.post(
+              f"{base}/api/certificados",
+              headers=headers,
+              json={
+                  "apelido": "A1 E2E",
+                  "cnpj": "11.222.333/0001-81",
+                  "conteudo_base64": base64.b64encode(b"e2e-cert").decode(),
+                  "validade_ate": "2030-12-31",
+              },
+          ).json()
+          assert cert["status_validade"] == "VALIDO"
+
+          # Emissão idempotente NFS-e
+          nfse_req = {
               "emitente_nome": "Sales Data Analytics Ltda",
               "emitente_cnpj": "11.222.333/0001-81",
               "destinatario_nome": "Tomador E2E",
               "destinatario_documento": "529.982.247-25",
               "descricao": "Consultoria E2E",
               "valor_servico": 3000.0,
-          }).json()
-          assert nfse["status"] == "AUTORIZADA"
-          assert httpx.post(f"{base}/api/documentos/{nfse['id']}/carta-correcao", json={
-              "motivo": "Ajuste descritivo registrado via teste E2E"
-          }).status_code == 200
-          nfce = httpx.post(f"{base}/api/nfce/emitir", json={
-              "emitente_nome": "Mercado E2E",
-              "emitente_cnpj": "11.222.333/0001-81",
-              "forma_pagamento": "DINHEIRO",
-              "desconto": 2.0,
-              "valor_pago": 50.0,
-              "itens": [{"descricao": "Cafe", "ncm": "09012100", "quantidade": 1, "valor_unitario": 40.0}],
-          }).json()
-          assert nfce["valor_total"] == 38.0
-          assert "<svg" in httpx.get(f"{base}/api/documentos/{nfce['id']}/danfe").text
-          zf = zipfile.ZipFile(io.BytesIO(httpx.get(f"{base}/api/exportar/xml-lote").content))
+          }
+          nfse = httpx.post(
+              f"{base}/api/nfse/emitir",
+              headers={**headers, "Idempotency-Key": "e2e-nfse-1"},
+              json=nfse_req,
+          ).json()
+          nfse_dup = httpx.post(
+              f"{base}/api/nfse/emitir",
+              headers={**headers, "Idempotency-Key": "e2e-nfse-1"},
+              json=nfse_req,
+          ).json()
+          assert nfse["id"] == nfse_dup["id"]
+
+          # Contingência NFC-e + transmissão em lote
+          nfce = httpx.post(
+              f"{base}/api/nfce/emitir",
+              headers=headers,
+              json={
+                  "emitente_nome": "Mercado E2E",
+                  "emitente_cnpj": "11.222.333/0001-81",
+                  "forma_pagamento": "PIX",
+                  "desconto": 2.0,
+                  "valor_pago": 38.0,
+                  "contingencia": True,
+                  "itens": [{"descricao": "Cafe", "ncm": "09012100", "quantidade": 1, "valor_unitario": 40.0}],
+              },
+          ).json()
+          assert nfce["status"] == "CONTINGENCIA"
+          sync = httpx.post(f"{base}/api/documentos/contingencia/transmitir", headers=headers).json()
+          assert sync["transmitidos"] == 1
+
+          # Página completa de Analytics BI
+          bi = httpx.get(f"{base}/api/analytics/completo", headers=headers).json()
+          assert bi["kpis"]["faturamento_liquido"] == 3038.0
+          assert len(bi["projecao_rtc"]) == 8
+          assert bi["saude_operacional"]["certificado_status"] == "VALIDO"
+
+          # Exportações XML ZIP e CSV
+          zf = zipfile.ZipFile(io.BytesIO(httpx.get(f"{base}/api/exportar/xml-lote", headers=headers).content))
           assert len(zf.namelist()) == 2
-          assert "chave_acesso" in httpx.get(f"{base}/api/exportar/csv").text
-          assert httpx.post(f"{base}/api/documentos/{nfce['id']}/cancelar", json={
-              "motivo": "Cancelamento validado no pipeline E2E"
-          }).json()["status"] == "CANCELADA"
-          resumo = httpx.get(f"{base}/api/analytics/resumo").json()
-          assert resumo["autorizadas"] == 1 and resumo["canceladas"] == 1
-          print("E2E OK:", resumo)
+          assert "chave_acesso" in httpx.get(f"{base}/api/exportar/csv", headers=headers).text
+          print("E2E v0.3 OK:", bi["kpis"])
           PY

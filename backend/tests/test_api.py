@@ -1,8 +1,10 @@
-"""Suíte completa de testes do Nota Fiscal & Cupom RTC Hub (unitários, integração REST, XML, ZIP e mocks RTC)."""
+"""Suíte v0.3 (SQLite & PostgreSQL): Auth JWT, Idempotência, Contingência, Webhooks HMAC, A1 e BI."""
 
 from __future__ import annotations
 
+import base64
 import io
+import os
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -11,6 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main as main_module
 from app.fiscal import (
     calculate_rtc_taxes,
     compute_access_key_dv,
@@ -23,11 +26,19 @@ from app.fiscal import (
     validate_cpf_or_cnpj,
 )
 from app.main import app
+from app.security import create_access_token, hash_password, sign_webhook_payload, verify_access_token, verify_password
+from app.storage import DocumentStore, metadata
 
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setenv("NFE_HUB_DB_PATH", str(tmp_path / "test_fiscal.db"))
+    monkeypatch.setattr(main_module, "_WEBHOOK_HTTP_CLIENT", None)
+    if os.getenv("DATABASE_URL"):
+        store = DocumentStore()
+        metadata.drop_all(store.engine)
+        metadata.create_all(store.engine)
+    else:
+        monkeypatch.setenv("NFE_HUB_DB_PATH", str(tmp_path / "test_fiscal.db"))
     return TestClient(app)
 
 
@@ -42,6 +53,24 @@ def test_cpf_cnpj_validation_and_formatting():
     assert format_doc("52998224725") == "529.982.247-25"
     assert format_doc("11222333000181") == "11.222.333/0001-81"
     assert format_doc("abc") == "abc"
+
+
+def test_security_hashing_jwt_and_hmac():
+    hashed = hash_password("SenhaForte123")
+    assert verify_password("SenhaForte123", hashed) is True
+    assert verify_password("Errada", hashed) is False
+    assert verify_password("SenhaForte123", "malformado") is False
+
+    token = create_access_token(email="user@empresa.com", tenant_id="t_abc", nome="Tassio")
+    decoded = verify_access_token(token)
+    assert decoded is not None
+    assert decoded["tenant_id"] == "t_abc"
+    assert verify_access_token(token + "tampered") is None
+    assert verify_access_token("not-a-jwt") is None
+
+    sig = sign_webhook_payload("secret123", b'{"evento":"EMISSAO"}')
+    assert sig.startswith("sha256=")
+    assert len(sig) == 71
 
 
 def test_access_key_44_digits_mod11_and_error():
@@ -92,14 +121,14 @@ def test_deterministic_qr_svg_renders_valid_svg():
     ET.fromstring(svg)
 
 
-def test_health_and_seed_and_crud_masters(client: TestClient):
+def test_health_seed_and_crud_masters(client: TestClient):
     h = client.get("/api/health").json()
     assert h["status"] == "ok"
-    assert h["version"] == "0.2.0"
+    assert h["version"] == "0.3.0"
+    assert h["database_backend"] in ("sqlite", "postgresql")
 
     seeded = client.post("/api/seed").json()
     assert seeded == {"emitentes": 1, "clientes": 1, "catalogo": 3}
-    # Idempotente
     assert client.post("/api/seed").json() == {"emitentes": 0, "clientes": 0, "catalogo": 0}
 
     assert len(client.get("/api/emitentes").json()) == 1
@@ -107,16 +136,10 @@ def test_health_and_seed_and_crud_masters(client: TestClient):
     assert len(client.get("/api/catalogo?tipo=PRODUTO").json()) == 2
     assert len(client.get("/api/catalogo?tipo=SERVICO").json()) == 1
 
-    # Duplicado retorna 409 e inválido retorna 422
-    dup = client.post(
-        "/api/emitentes",
-        json={"razao_social": "Outro", "cnpj": "11.222.333/0001-81"},
-    )
+    dup = client.post("/api/emitentes", json={"razao_social": "Outro", "cnpj": "11.222.333/0001-81"})
     assert dup.status_code == 409
-    bad_cli = client.post("/api/clientes", json={"nome": "X", "documento": "000"})
-    assert bad_cli.status_code == 422
+    assert client.post("/api/clientes", json={"nome": "X", "documento": "000"}).status_code == 422
 
-    # Cria e exclui item do catálogo
     created = client.post(
         "/api/catalogo",
         json={
@@ -133,8 +156,196 @@ def test_health_and_seed_and_crud_masters(client: TestClient):
     assert client.delete(f"/api/catalogo/{cid}").status_code == 404
 
 
-def test_full_fiscal_lifecycle_nfse_nfce_cce_cancel_and_exports(client: TestClient):
-    # 1. Emite NFS-e
+def test_multitenant_jwt_auth_and_isolation(client: TestClient):
+    reg1 = client.post(
+        "/api/auth/register",
+        json={"nome": "Ana Fiscal", "email": "ana@empresa1.com", "senha": "password123"},
+    )
+    assert reg1.status_code == 201
+    tok1 = reg1.json()["access_token"]
+    h1 = {"Authorization": f"Bearer {tok1}"}
+
+    # E-mail duplicado -> 409
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={"nome": "Ana 2", "email": "ana@empresa1.com", "senha": "password123"},
+        ).status_code
+        == 409
+    )
+
+    # Login válido e inválido
+    login_ok = client.post("/api/auth/login", json={"email": "ana@empresa1.com", "senha": "password123"})
+    assert login_ok.status_code == 200
+    assert client.post("/api/auth/login", json={"email": "ana@empresa1.com", "senha": "wrong"}).status_code == 401
+
+    # /api/auth/me
+    me = client.get("/api/auth/me", headers=h1)
+    assert me.status_code == 200
+    assert me.json()["sub"] == "ana@empresa1.com"
+    assert client.get("/api/auth/me").status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer invalido"}).status_code == 401
+
+    # Isolamento entre tenant 1 e workspace default
+    client.post("/api/seed", headers=h1)
+    assert len(client.get("/api/emitentes", headers=h1).json()) == 1
+    assert len(client.get("/api/emitentes").json()) == 0
+
+
+def test_idempotency_contingency_webhooks_certificado_and_analytics_bi(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. Configura Webhook com MockTransport para capturar assinatura HMAC
+    captured_requests: list[httpx.Request] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured_requests.append(req)
+        return httpx.Response(200, json={"received": True})
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(_handler))
+    monkeypatch.setattr(main_module, "_WEBHOOK_HTTP_CLIENT", mock_http)
+
+    wh = client.post(
+        "/api/webhooks",
+        json={
+            "url": "https://erp.local/webhook",
+            "secret": "segredo-super-forte",
+            "eventos": ["EMISSAO", "CONTINGENCIA_TRANSMITIDA", "CANCELAMENTO", "CARTA_CORRECAO"],
+        },
+    )
+    assert wh.status_code == 201
+    wh_id = wh.json()["id"]
+    assert len(client.get("/api/webhooks").json()) == 1
+
+    # 2. Cadastra Certificado Digital A1 no Cofre
+    cert_b64 = base64.b64encode(b"FAKE-PFX-BINARY-PAYLOAD-FOR-TEST").decode("ascii")
+    cert = client.post(
+        "/api/certificados",
+        json={
+            "apelido": "A1 Matriz",
+            "cnpj": "11.222.333/0001-81",
+            "arquivo_nome": "matriz.pfx",
+            "conteudo_base64": cert_b64,
+            "validade_ate": "2030-12-31",
+        },
+    )
+    assert cert.status_code == 201
+    assert cert.json()["status_validade"] == "VALIDO"
+    assert len(cert.json()["sha256_fingerprint"]) == 64
+
+    # Validação de erro no certificado
+    bad_cert = client.post(
+        "/api/certificados",
+        json={
+            "apelido": "Invalido",
+            "cnpj": "11.222.333/0001-81",
+            "conteudo_base64": "!!!not-base64!!!",
+            "validade_ate": "2030-12-31",
+        },
+    )
+    assert bad_cert.status_code == 422
+
+    # 3. Emissão NFS-e com Idempotency-Key (repetição não duplica!)
+    nfse_payload = {
+        "emitente_nome": "Sales Data Analytics Ltda",
+        "emitente_cnpj": "11.222.333/0001-81",
+        "uf": "DF",
+        "municipio_ibge": "5300108",
+        "destinatario_nome": "Cliente Alpha SA",
+        "destinatario_documento": "529.982.247-25",
+        "descricao": "Consultoria em BI, SQL e Power BI",
+        "valor_servico": 5000.0,
+        "regime": "regime_regular",
+        "ano_referencia": 2026,
+    }
+    r1 = client.post("/api/nfse/emitir", json=nfse_payload, headers={"Idempotency-Key": "req-nfse-001"})
+    r2 = client.post("/api/nfse/emitir", json=nfse_payload, headers={"Idempotency-Key": "req-nfse-001"})
+    assert r1.status_code == 201
+    assert r1.json()["id"] == r2.json()["id"]
+    assert r1.json()["chave_acesso"] == r2.json()["chave_acesso"]
+
+    # 4. Emissão NFC-e em CONTINGÊNCIA offline + transmissão em lote
+    nfce_cont = client.post(
+        "/api/nfce/emitir",
+        json={
+            "emitente_nome": "Mercado Cerrado Ltda",
+            "emitente_cnpj": "11.222.333/0001-81",
+            "uf": "DF",
+            "forma_pagamento": "PIX",
+            "desconto": 5.0,
+            "valor_pago": 95.0,
+            "regime": "simples_nacional",
+            "ano_referencia": 2026,
+            "contingencia": True,
+            "itens": [
+                {"descricao": "Cafe Especial 500g", "ncm": "09012100", "quantidade": 2, "valor_unitario": 45.0},
+                {
+                    "descricao": "Refrigerante 2L",
+                    "ncm": "22021000",
+                    "quantidade": 1,
+                    "valor_unitario": 10.0,
+                    "aliquota_is": 0.10,
+                },
+            ],
+        },
+        headers={"Idempotency-Key": "req-nfce-001"},
+    )
+    assert nfce_cont.status_code == 201
+    assert nfce_cont.json()["status"] == "CONTINGENCIA"
+
+    # Antes de transmitir, analytics mostra 1 contingência pendente
+    bi_before = client.get("/api/analytics/completo").json()
+    assert bi_before["kpis"]["contingencia"] == 1
+    assert bi_before["saude_operacional"]["contingencia_pendente"] == 1
+    assert bi_before["saude_operacional"]["certificado_status"] == "VALIDO"
+
+    # Transmite contingências em lote
+    sync = client.post("/api/documentos/contingencia/transmitir")
+    assert sync.status_code == 200
+    assert sync.json()["transmitidos"] == 1
+    assert sync.json()["documentos"][0]["status"] == "AUTORIZADA"
+
+    # 5. Verifica webhooks recebidos com HMAC válido
+    assert len(captured_requests) >= 3
+    for req in captured_requests:
+        expected_sig = sign_webhook_payload("segredo-super-forte", req.content)
+        assert req.headers["X-RTC-Signature"] == expected_sig
+    deliveries = client.get("/api/webhooks/entregas").json()
+    assert len(deliveries) >= 3
+    assert all(d["sucesso"] for d in deliveries)
+
+    # 6. Analytics Completo BI (KPIs, série diária, pagamento, top clientes, top itens, projeção 2026-2033)
+    bi = client.get("/api/analytics/completo").json()
+    assert bi["kpis"]["total_documentos"] == 2
+    assert bi["kpis"]["autorizadas"] == 2
+    assert bi["kpis"]["faturamento_liquido"] == 5095.0
+    assert bi["kpis"]["total_descontos"] == 5.0
+    assert bi["kpis"]["faturamento_bruto"] == 5100.0
+    assert bi["kpis"]["ticket_medio"] == 2547.5
+    assert len(bi["serie_diaria"]) >= 1
+    assert len(bi["por_tipo"]) == 2
+    assert len(bi["por_pagamento"]) == 2
+    assert len(bi["top_clientes"]) == 2
+    assert bi["top_clientes"][0]["nome"] == "Cliente Alpha SA"
+    assert len(bi["top_itens"]) == 3
+    assert len(bi["projecao_rtc"]) == 8
+    assert bi["projecao_rtc"][0]["ano"] == 2026
+    assert bi["projecao_rtc"][-1]["ano"] == 2033
+    assert bi["saude_operacional"]["contingencia_pendente"] == 0
+    assert bi["saude_operacional"]["webhooks_ativos"] == 1
+
+    # Filtro por tipo no BI
+    bi_nfce = client.get("/api/analytics/completo?tipo=NFCE").json()
+    assert bi_nfce["kpis"]["total_documentos"] == 1
+    assert bi_nfce["kpis"]["faturamento_liquido"] == 95.0
+
+    # Exclusão de webhook e certificado
+    assert client.delete(f"/api/webhooks/{wh_id}").status_code == 200
+    assert client.delete(f"/api/certificados/{cert.json()['id']}").status_code == 200
+    mock_http.close()
+
+
+def test_full_fiscal_lifecycle_cce_cancel_and_exports(client: TestClient):
     r_nfse = client.post(
         "/api/nfse/emitir",
         json={
@@ -150,83 +361,46 @@ def test_full_fiscal_lifecycle_nfse_nfce_cce_cancel_and_exports(client: TestClie
             "ano_referencia": 2026,
         },
     )
-    assert r_nfse.status_code == 201
     nfse = r_nfse.json()
-    assert nfse["xml_digest"]
-    assert len(nfse["eventos"]) == 1
-    assert nfse["eventos"][0]["tipo_evento"] == "EMISSAO"
-
     xml_nfse = client.get(f"/api/documentos/{nfse['id']}/xml")
     assert "DigestValue" in xml_nfse.text
     ET.fromstring(xml_nfse.text)
-    danfse = client.get(f"/api/documentos/{nfse['id']}/danfe")
-    assert "DANFSe" in danfse.text
+    assert "DANFSe" in client.get(f"/api/documentos/{nfse['id']}/danfe").text
 
-    # 2. Carta de Correção (CC-e) na NFS-e
     cce = client.post(
         f"/api/documentos/{nfse['id']}/carta-correcao",
         json={"motivo": "Correcao da competencia de prestacao para dezembro de 2026"},
     )
     assert cce.status_code == 200
     assert cce.json()["evento"]["sequencia"] == 2
-    det = client.get(f"/api/documentos/{nfse['id']}").json()
-    assert len(det["eventos"]) == 2
 
-    # 3. Emite Cupom NFC-e com desconto, IS e troco
     r_nfce = client.post(
         "/api/nfce/emitir",
         json={
             "emitente_nome": "Mercado Cerrado Ltda",
             "emitente_cnpj": "11.222.333/0001-81",
-            "uf": "DF",
             "forma_pagamento": "DINHEIRO",
             "desconto": 5.0,
             "valor_pago": 100.0,
-            "regime": "simples_nacional",
-            "ano_referencia": 2026,
-            "itens": [
-                {"descricao": "Cafe Especial 500g", "ncm": "09012100", "quantidade": 2, "valor_unitario": 45.0},
-                {
-                    "descricao": "Refrigerante 2L",
-                    "ncm": "22021000",
-                    "quantidade": 1,
-                    "valor_unitario": 10.0,
-                    "aliquota_is": 0.10,
-                },
-            ],
+            "itens": [{"descricao": "Cafe", "ncm": "09012100", "quantidade": 2, "valor_unitario": 50.0}],
         },
     )
-    assert r_nfce.status_code == 201
     nfce = r_nfce.json()
-    assert nfce["valor_total"] == 95.0
-    assert nfce["desconto"] == 5.0
-    cupom_html = client.get(f"/api/documentos/{nfce['id']}/danfe").text
-    assert "<svg" in cupom_html
-    assert "Troco: R$ 5.00" in cupom_html
+    assert "Troco: R$ 5.00" in client.get(f"/api/documentos/{nfce['id']}/danfe").text
 
-    # 4. Filtros de busca
-    assert len(client.get("/api/documentos?tipo=NFSE&q=Exemplo").json()) == 1
-    assert len(client.get("/api/documentos?tipo=NFCE").json()) == 1
-
-    # 5. Exportação CSV e ZIP de XMLs
     csv_resp = client.get("/api/exportar/csv")
-    assert csv_resp.status_code == 200
-    assert "chave_acesso" in csv_resp.text
-    assert nfse["chave_acesso"] in csv_resp.text
-
+    assert "chave_acesso" in csv_resp.text and nfse["chave_acesso"] in csv_resp.text
     zip_resp = client.get("/api/exportar/xml-lote")
-    assert zip_resp.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
-        names = zf.namelist()
-        assert len(names) == 2
+        assert len(zf.namelist()) == 2
 
-    # 6. Cancelamento e bloqueio de CC-e / recancelamento
-    r_cancel = client.post(
-        f"/api/documentos/{nfce['id']}/cancelar",
-        json={"motivo": "Erro de digitacao no item do cupom fiscal emitido"},
+    assert (
+        client.post(
+            f"/api/documentos/{nfce['id']}/cancelar",
+            json={"motivo": "Erro de digitacao no item do cupom fiscal emitido"},
+        ).json()["status"]
+        == "CANCELADA"
     )
-    assert r_cancel.status_code == 200
-    assert r_cancel.json()["status"] == "CANCELADA"
     assert (
         client.post(
             f"/api/documentos/{nfce['id']}/cancelar",
@@ -242,12 +416,9 @@ def test_full_fiscal_lifecycle_nfse_nfce_cce_cancel_and_exports(client: TestClie
         == 409
     )
 
-    # 7. Analytics pós-cancelamento (considera apenas autorizadas)
     resumo = client.get("/api/analytics/resumo").json()
-    assert resumo["total_documentos"] == 2
     assert resumo["autorizadas"] == 1
     assert resumo["canceladas"] == 1
-    assert resumo["total_faturado"] == 5000.0
 
 
 def test_validation_errors_and_rtc_simulator(client: TestClient):

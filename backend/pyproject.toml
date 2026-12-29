@@ -4,21 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nota-fiscal-rtc-hub-backend"
-version = "0.2.0"
-description = "Sistema completo de emissão de NFS-e Padrão Nacional, Cupom Fiscal NFC-e e Motor Reforma Tributária (CBS/IBS/IS)"
+version = "0.3.0"
+description = "Sistema web completo de emissão de NFS-e, NFC-e, Análises BI e Motor Reforma Tributária (CBS/IBS/IS)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "httpx>=0.27.0",
+    "sqlalchemy>=2.0.30",
 ]
 
 [project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.2.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
     "ruff>=0.8.0",
+    "psycopg[binary]>=3.2.0",
 ]
 
 [tool.hatch.build.targets.wheel]

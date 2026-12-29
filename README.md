@@ -1,42 +1,64 @@
-# Nota Fiscal & Cupom RTC Hub
+# Nota Fiscal & Cupom RTC Hub (`v0.3`)
 
-Sistema **Full-Stack completo e testado em 3 camadas** (**FastAPI + SQLite + React 18 + TypeScript + Vite + Nginx + Docker Compose**) para **emissão de Nota Fiscal de Serviço (NFS-e Padrão Nacional)** e **Cupom Fiscal Eletrônico (NFC-e Modelo 65)** com motor tributário da **Reforma Tributária (CBS, IBS e Imposto Seletivo · 2026–2033)** e adaptador HTTP pronto para os repositórios oficiais open-source da **Receita Federal** ([`ReceitaFederal/calculadora-rtc-regime-regular`](https://github.com/ReceitaFederal/calculadora-rtc-regime-regular), [`calculadora-rtc-simples-nacional`](https://github.com/ReceitaFederal/calculadora-rtc-simples-nacional) e [`calculadora-rtc-gerador-danfse`](https://github.com/ReceitaFederal/calculadora-rtc-gerador-danfse)).
+Sistema **Web Full-Stack** completo para emissão de **NFS-e (Padrão Nacional)** e **PDV Cupom Fiscal (NFC-e Modelo 65)** preparado para a **Reforma Tributária (CBS, IBS e Imposto Seletivo — 2026 a 2033)**, com página dedicada de **Análises & BI**, suporte dual **PostgreSQL (produção) + SQLite (desenvolvimento)**, autenticação **JWT multi-tenant**, **contingência offline**, **webhooks HMAC-SHA256** e **cofre de certificado digital A1**.
 
-```mermaid
-flowchart LR
-    UI["Frontend React + TS (6 Módulos + Vitest)"] -->|"Proxy /api"| API["Backend FastAPI (Pytest + Cov >= 85%)"]
-    API --> CRUD["Cadastros (Emitentes / Clientes / Catálogo)"]
-    API --> RTC["Motor RTC (CBS / IBS / IS · 2026-2033)"]
-    RTC -. opcional .-> RFB["Containers Oficiais ReceitaFederal/calculadora-rtc-*"]
-    API --> DOCS["XML Assinado (SHA-256) + DANFSe A4 + Cupom 80mm QR SVG"]
-    API --> EXP["Eventos (CC-e / Cancelamento) + Livro CSV + Lote XML (.zip)"]
-```
+---
 
-## Módulos Entregues
+## Arquitetura Web & Banco de Dados
 
-1. **Dashboard Fiscal & Exportação Contábil:** KPIs em tempo real (Faturamento, CBS, IBS, IS, Legado, Carga Média), botão *Carregar Dados Demo*, exportação de **Livro Fiscal CSV** e download de **Lote XML (.zip)** para o contador.
-2. **Emissor NFS-e (Padrão Nacional):** seleção rápida do catálogo de serviços, validação de CPF/CNPJ, chave 44 dígitos (módulo 11), XML DPS com `<IBSCBS>` + `<Signature>` (Digest SHA-256) e **DANFSe A4** imprimível.
-3. **PDV Cupom Fiscal (NFC-e Modelo 65):** adição rápida de produtos do catálogo, NCM, Imposto Seletivo (`IS`), desconto, troco automático, pagamento (PIX/Crédito/Débito/Dinheiro), XML NFC-e e **Cupom Térmico 80mm com QR Code SVG**.
-4. **Documentos & Trilha de Eventos:** busca por número/chave/destinatário, filtros por tipo e status, emissão de **Carta de Correção (CC-e)** e **Cancelamento** (justificativa ≥ 15 caracteres) com histórico sequencial de eventos.
-5. **Cadastros Mestres (CRUD):** gestão persistida em SQLite de Emitentes, Clientes e Catálogo de Produtos/Serviços.
-6. **Simulador Reforma Tributária (2026–2033):** comparativo **Regime Regular × Simples Nacional** e curva anual completa.
-
-## Testes & Qualidade (GitHub Actions CI)
-
-| Camada | Ferramentas | O que valida |
+| Camada | Tecnologia | Papel em Produção |
 | :--- | :--- | :--- |
-| **Backend** | `ruff` + `pytest` + `pytest-cov` | CPF/CNPJ, chave 44 dígitos mod-11, RTC 2026–2033, mock HTTP `ReceitaFederal`, CRUD, NFS-e, NFC-e, CC-e, cancelamento, CSV, ZIP e **cobertura ≥ 85%** |
-| **Frontend** | `Vitest` + `Testing Library` + `tsc` + `vite build` | Renderização do Dashboard, navegação, emissão NFS-e, simulador RTC, tipagem estrita e build de produção |
-| **E2E & Infra** | `uvicorn` live + `httpx` + `docker compose config` | Fluxo HTTP completo contra servidor real + validação de sintaxe do `docker-compose.yml` |
+| **Frontend Web (SPA)** | React 19 + TypeScript + Vite + Nginx | Emissão web (desktop/PDV), Página Completa de Análises & BI, Simulador RTC e visualização DANFSe / Cupom 80mm. |
+| **Backend API** | FastAPI + Pydantic v2 + SQLAlchemy 2.0 | API REST stateless com `Idempotency-Key`, JWT multi-tenant, XML SHA-256, contingência offline e webhooks assinados. |
+| **Banco de Dados** | **PostgreSQL 16** (produção) / **SQLite** (dev) | Mesma camada SQLAlchemy Core via `DATABASE_URL` (`postgresql+psycopg://...` no Docker/Nuvem ou SQLite local zero-config). |
+| **Motor RTC (Opcional)** | `ReceitaFederal/calculadora-rtc-*` | Conector HTTP nativo para as calculadoras oficiais da Receita Federal (`RTC_REGULAR_URL` / `RTC_SIMPLES_URL`), com fallback determinístico embutido. |
 
-## Como rodar
+---
+
+## Funcionalidades (`v0.3`)
+
+- **Central de Análises Fiscais & BI (página dedicada `/analytics`):**
+  - Filtros combináveis por **Tipo** (NFS-e/NFC-e), **Regime** (Regular/Simples), **Status** e **Ano-Base**.
+  - 6 KPIs executivos: Faturamento Líquido/Bruto/Descontos, Ticket Médio, Carga Tributária Efetiva, Total CBS+IBS+IS, Taxa de Cancelamento e Saúde Operacional (DB, Certificado A1, Contingência e Webhooks).
+  - Gráficos interativos em SVG/CSS: Evolução Diária (Faturamento × Tributos), Composição Tributária Empilhada, Mix por Tipo e Meios de Pagamento (PIX/Crédito/Débito/Dinheiro/Faturado) e **Projeção 2026–2033 calculada sobre o faturamento real emitido**.
+  - Rankings de **Top Clientes/Tomadores** e **Top Produtos/Serviços**, além de exportação **JSON BI** e **Livro Fiscal CSV**.
+- **Emissão NFS-e & PDV Cupom NFC-e:** validação real de CPF/CNPJ, chave de acesso 44 dígitos (Módulo 11), XML Padrão Nacional + tags `IBSCBS` + `DigestValue` SHA-256, QR Code SVG offline no cupom 80mm e proteção anti-duplicidade via header `Idempotency-Key`.
+- **Contingência Offline & Transmissão em Lote:** emissão com `contingencia: true` quando SEFAZ/Prefeitura estiver fora e sincronização em lote (`POST /api/documentos/contingencia/transmitir`).
+- **Eventos Fiscais:** Carta de Correção Eletrônica (`CC-e`) e Cancelamento com trilha de auditoria sequencial.
+- **Integrações & Segurança:** Login/Registro **JWT multi-tenant** (workspaces isolados), **Webhooks assinados (`X-RTC-Signature: sha256=...`)** com log de entregas e **Cofre de Certificado Digital A1** (fingerprint SHA-256 e alerta de vencimento sem expor chave privada).
+
+---
+
+## Como rodar via Web (Docker Compose + PostgreSQL 16)
 
 ```bash
 docker compose up --build
-# App completo (Nginx + proxy /api): http://localhost:5173
-# Swagger API: http://localhost:8000/docs
 ```
 
-## Licença
+- **Aplicação Web:** `http://localhost:5173`
+- **API & Swagger Docs:** `http://localhost:8000/docs`
+- **PostgreSQL 16:** `localhost:5432` (banco `nota_fiscal_rtc`)
 
-MIT — Tássio Sales
+### Desenvolvimento local (SQLite zero-config)
+
+```bash
+# Backend
+cd backend
+pip install -e ".[dev]"
+uvicorn app.main:app --reload --port 8000
+
+# Frontend
+cd frontend
+npm install
+npm run dev
+```
+
+---
+
+## Qualidade & CI (GitHub Actions)
+
+Cada commit executa automaticamente 4 jobs independentes:
+1. **Backend SQLite:** `ruff check` + `pytest --cov=app --cov-fail-under=85`
+2. **Backend PostgreSQL 16:** suíte `pytest` completa contra container PostgreSQL 16 real
+3. **Frontend:** `vitest run` + `tsc --noEmit` + `vite build`
+4. **Live Full-Stack E2E:** sobe `uvicorn` real, valida JWT, A1, idempotência, contingência, BI completo, CSV/ZIP e `docker compose config`
