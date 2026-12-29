@@ -1,0 +1,23 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - NFE_HUB_DB_PATH=/app/data/nota_fiscal_rtc.db
+      # Opcional: conecte diretamente aos serviços oficiais da Receita Federal (github.com/ReceitaFederal)
+      # - RTC_REGULAR_URL=http://rtc-regular:8080
+      # - RTC_SIMPLES_URL=http://rtc-simples:8081
+      # - DANFSE_SERVICE_URL=http://danfse:8082
+    volumes:
+      - fiscal_data:/app/data
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+volumes:
+  fiscal_data:
