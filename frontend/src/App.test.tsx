@@ -195,12 +195,12 @@ describe("Nota Fiscal & Cupom RTC Hub UI v0.3", () => {
     await waitFor(() => expect(screen.getByText("Banco: POSTGRESQL")).toBeInTheDocument());
 
     fireEvent.click(screen.getByText("Análises & BI"));
-    await waitFor(() => expect(screen.getByText("Central de Análises Fiscais & BI (RTC)")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Empresa Tomadora SA")).toBeInTheDocument());
+    expect(screen.getByText("Central de Análises Fiscais & BI (RTC)")).toBeInTheDocument();
     expect(screen.getByText("Composição Tributária Empilhada (CBS × IBS × IS × Legado)")).toBeInTheDocument();
     expect(screen.getByText("Projeção Reforma Tributária (2026–2033) sobre o Faturamento Real Emitido")).toBeInTheDocument();
-    expect(screen.getByText("Empresa Tomadora SA")).toBeInTheDocument();
     expect(screen.getByText("Café Especial 500g")).toBeInTheDocument();
-    expect(screen.getByText("2033")).toBeInTheDocument();
+    expect(screen.getAllByText("2033").length).toBeGreaterThanOrEqual(2);
   });
 
   it("emits an NFS-e and displays DANFSe and XML actions", async () => {
